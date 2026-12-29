@@ -112,26 +112,30 @@ jobs:
       - name: Instalar Roblox Studio e preparar perfil RDP
         shell: pwsh
         run: |
+          $ProgressPreference = 'SilentlyContinue'
           $studioDir = "$env:LOCALAPPDATA\Roblox"
+          $exe = "C:\Dados\RobloxStudioInstaller.exe"
+          New-Item -ItemType Directory -Path "C:\Dados" -Force | Out-Null
+
           if (-not (Test-Path "$studioDir\Versions")) {
             $url = "https://setup.rbxcdn.com/RobloxStudioInstaller.exe"
-            $exe = "$env:TEMP\RobloxStudioInstaller.exe"
-            Invoke-WebRequest -Uri $url -OutFile $exe
-            Start-Process $exe -ArgumentList "/silent" -Wait
+            curl.exe -L --retry 3 --connect-timeout 30 --max-time 180 -o $exe $url
+
+            if (Test-Path $exe) {
+              $p = Start-Process -FilePath $exe -ArgumentList "/silent" -PassThru
+              $waited = 0
+              while (-not $p.HasExited -and $waited -lt 90) {
+                Start-Sleep -Seconds 3
+                $waited += 3
+              }
+              if (-not $p.HasExited) {
+                Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              }
+            }
           }
 
-          New-Item -ItemType Directory -Path "C:\Users\RDP\AppData\Local\Roblox" -Force -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Path "C:\Users\RDP\Documents\Roblox" -Force -ErrorAction SilentlyContinue
-
-          if (Test-Path $studioDir) {
-            robocopy $studioDir "C:\Users\RDP\AppData\Local\Roblox" /E /NFL /NDL /NJH /NJS /NP | Out-Null
-          }
-
-          if (Test-Path "C:\Dados\RobloxAppData") {
-            robocopy "C:\Dados\RobloxAppData" "C:\Users\RDP\AppData\Local\Roblox" /E /NFL /NDL /NJH /NJS /NP | Out-Null
-          }
-          if (Test-Path "C:\Dados\RobloxProjetos") {
-            robocopy "C:\Dados\RobloxProjetos" "C:\Users\RDP\Documents\Roblox" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          if ((Test-Path $studioDir) -and -not (Test-Path "C:\Dados\RobloxAppData\Versions")) {
+            robocopy $studioDir "C:\Dados\RobloxAppData" /E /NFL /NDL /NJH /NJS /NP | Out-Null
           }
 
       - name: Criar App Controle Gamer Overlay em C:\Dados
@@ -662,24 +666,27 @@ jobs:
           $pyw = (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
           if (-not $pyw) { $pyw = (Get-Command python.exe).Source }
 
-          $startup = "C:\Users\RDP\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+          $startup = "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp"
           New-Item -ItemType Directory -Path $startup -Force | Out-Null
 
-          $vbs = @"
-          Set WshShell = CreateObject("WScript.Shell")
-          WshShell.CurrentDirectory = "C:\Dados"
-          WshShell.Run """$pyw"" ""C:\Dados\controle_gamer.py""", 0, False
+          $bat = @"
+          @echo off
+          if exist "C:\Dados\RobloxAppData" robocopy "C:\Dados\RobloxAppData" "%LOCALAPPDATA%\Roblox" /E /NFL /NDL /NJH /NJS /NP >nul
+          if exist "C:\Dados\RobloxProjetos" robocopy "C:\Dados\RobloxProjetos" "%USERPROFILE%\Documents\Roblox" /E /NFL /NDL /NJH /NJS /NP >nul
+          if exist "C:\Dados\RobloxStudioInstaller.exe" if not exist "%LOCALAPPDATA%\Roblox\Versions" start "" "C:\Dados\RobloxStudioInstaller.exe" /silent
+          start "" "$pyw" "C:\Dados\controle_gamer.py"
           "@
-          Set-Content -Path "$startup\controle_gamer.vbs" -Value $vbs -Encoding ASCII
+          Set-Content -Path "$startup\iniciar_controle_rdp.cmd" -Value $bat -Encoding ASCII
 
           icacls "C:\Dados" /grant "RDP:(OI)(CI)F" /T | Out-Null
 
       - name: Instalar Tailscale
         shell: pwsh
         run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $ProgressPreference = 'SilentlyContinue'
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
           $installerPath = "$env:TEMP\tailscale.msi"
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          curl.exe -L --retry 3 --connect-timeout 30 --max-time 180 -o $installerPath $tsUrl
           Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
           Remove-Item $installerPath -Force
 
