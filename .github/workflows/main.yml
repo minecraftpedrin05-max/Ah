@@ -12,8 +12,12 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Checkout do código
+      - name: Checkout do codigo
         uses: actions/checkout@v4
+
+      - name: Marcar hora de inicio
+        shell: pwsh
+        run: echo "JOB_START=$((Get-Date).ToString('o'))" >> $env:GITHUB_ENV
 
       - name: Restaurar banco/estado do branch estado-pc
         shell: pwsh
@@ -50,7 +54,6 @@ jobs:
             } | ConvertTo-Json -Depth 10 | Set-Content -Path $db -Encoding UTF8
           }
 
-          # Restaura arquivos para C:\Dados
           New-Item -ItemType Directory -Path "C:\Dados" -Force | Out-Null
           if (Test-Path "$estado\backup\dados.zip") {
             Expand-Archive -Path "$estado\backup\dados.zip" -DestinationPath "C:\Dados" -Force
@@ -103,23 +106,26 @@ jobs:
           echo "RDP_USER=RDP" >> $env:GITHUB_ENV
           echo "RDP_PASS=$password" >> $env:GITHUB_ENV
 
-          # Permissão total do usuário RDP em C:\Dados
+          New-Item -ItemType Directory -Path "C:\Dados" -Force | Out-Null
           icacls "C:\Dados" /grant "RDP:(OI)(CI)F" /T | Out-Null
 
-      - name: Instalar Roblox Studio e ferramentas
+      - name: Instalar Roblox Studio e preparar perfil RDP
         shell: pwsh
         run: |
-          $studio = "C:\Program Files (x86)\Roblox\Versions"
-          if (-not (Test-Path $studio)) {
+          $studioDir = "$env:LOCALAPPDATA\Roblox"
+          if (-not (Test-Path "$studioDir\Versions")) {
             $url = "https://setup.rbxcdn.com/RobloxStudioInstaller.exe"
             $exe = "$env:TEMP\RobloxStudioInstaller.exe"
             Invoke-WebRequest -Uri $url -OutFile $exe
             Start-Process $exe -ArgumentList "/silent" -Wait
           }
 
-          # Cria atalho/mapeamento dos dados do Roblox no perfil do RDP
           New-Item -ItemType Directory -Path "C:\Users\RDP\AppData\Local\Roblox" -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path "C:\Users\RDP\Documents\Roblox" -Force -ErrorAction SilentlyContinue
+
+          if (Test-Path $studioDir) {
+            robocopy $studioDir "C:\Users\RDP\AppData\Local\Roblox" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          }
 
       - name: Instalar Tailscale
         shell: pwsh
@@ -146,7 +152,7 @@ jobs:
           if (-not $tsIP) { Write-Error "Tailscale IP not assigned"; exit 1 }
           echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
 
-      - name: Iniciar salvamento automático do banco (a cada 5 min)
+      - name: Iniciar salvamento automatico do banco (a cada 3 min)
         shell: pwsh
         run: |
           $syncScript = @'
@@ -160,7 +166,6 @@ jobs:
 
           while ($true) {
             try {
-              # Copia AppData/Documentos do RDP para C:\Dados antes de zipar
               if (Test-Path "C:\Users\RDP\AppData\Local\Roblox") {
                 robocopy "C:\Users\RDP\AppData\Local\Roblox" "C:\Dados\RobloxAppData" /E /NFL /NDL /NJH /NJS /NP | Out-Null
               }
@@ -177,12 +182,13 @@ jobs:
             } catch {
               Write-Host "Erro no backup: $_"
             }
-            Start-Sleep -Seconds 300
+            Start-Sleep -Seconds 180
           }
           '@
 
           Set-Content -Path "C:\sync_banco.ps1" -Value $syncScript -Encoding UTF8
-          Start-Process pwsh -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File C:\sync_banco.ps1" -WindowStyle Hidden
+          $p = Start-Process pwsh -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File C:\sync_banco.ps1" -WindowStyle Hidden -PassThru
+          $p.Id | Set-Content "C:\sync_pid.txt"
 
       - name: Verificar RDP
         shell: pwsh
@@ -194,7 +200,7 @@ jobs:
               exit 1
           }
 
-      - name: Manter conexão ativa
+      - name: Manter conexao ativa (desliga RDP faltando ~15 min pro fim)
         shell: pwsh
         run: |
           Write-Host "`n=== RDP ACCESS ==="
@@ -202,15 +208,31 @@ jobs:
           Write-Host "Username: RDP (dominio: .\RDP)"
           Write-Host "Password: $env:RDP_PASS"
           Write-Host "==================`n"
-          while ($true) {
+
+          $inicio = [datetime]::Parse($env:JOB_START)
+          # Fica ligado ate 345 min (5h45m). Os 15 min restantes sao pro backup final.
+          while (((Get-Date) - $inicio).TotalMinutes -lt 345) {
               Write-Host "[$(Get-Date)] RDP Active"
-              Start-Sleep -Seconds 300
+              Start-Sleep -Seconds 60
           }
+
+          Write-Host "[$(Get-Date)] Fase 1: desligando RDP para o usuario (sem matar o Actions)..."
+          & logoff.exe RDP 2>$null
+          Start-Sleep -Seconds 5
+          Remove-NetFirewallRule -DisplayName "RDP-Tailscale" -ErrorAction SilentlyContinue
+          Stop-Service -Name TermService -Force -ErrorAction SilentlyContinue
+          Write-Host "[$(Get-Date)] RDP derrubado. Actions continua rodando pro backup final..."
 
       - name: Salvar banco ao encerrar (sempre roda)
         if: always()
         shell: pwsh
         run: |
+          # Para o backup automatico do fundo pra nao dar conflito no git
+          if (Test-Path "C:\sync_pid.txt") {
+            $syncPid = Get-Content "C:\sync_pid.txt" -ErrorAction SilentlyContinue
+            if ($syncPid) { Stop-Process -Id $syncPid -Force -ErrorAction SilentlyContinue }
+          }
+
           $estado = "C:\estado_pc"
           $dados = "C:\Dados"
 
@@ -229,5 +251,7 @@ jobs:
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
           git add .
-          git commit -m "Backup final" --allow-empty
+          git commit -m "Backup final $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" --allow-empty
           git push origin estado-pc
+
+          Write-Host "[$(Get-Date)] Backup final concluido. Encerrando job -> GitHub desliga a VM de verdade."
