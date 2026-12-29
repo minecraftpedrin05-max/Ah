@@ -47,7 +47,7 @@ jobs:
               criado_em = (Get-Date).ToString("o")
               roblox_projetos = @()
               roblox_plugins = @()
-              apps_instalados = @("RobloxStudio")
+              apps_instalados = @("RobloxStudio", "ControleGamerOverlay")
               compras = @()
               configuracoes = @{}
               progresso_jogo = @{}
@@ -127,118 +127,673 @@ jobs:
             robocopy $studioDir "C:\Users\RDP\AppData\Local\Roblox" /E /NFL /NDL /NJH /NJS /NP | Out-Null
           }
 
-      - name: Instalar Tailscale
+      - name: Criar App Controle Gamer Overlay em C:\Dados
         shell: pwsh
         run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $installerPath = "$env:TEMP\tailscale.msi"
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installerPath -Force
+          $pyCode = @'
+import tkinter as tk
+import ctypes
+from ctypes import wintypes
+import json
+import math
+import os
 
-      - name: Conectar Tailscale
-        shell: pwsh
-        run: |
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
+CONFIG_PATH = r"C:\Dados\config_controle.json"
+if not os.path.exists(r"C:\Dados"):
+    CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config_controle.json")
 
-          $tsIP = $null
-          $retries = 0
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-              Start-Sleep -Seconds 5
-              $retries++
-          }
+DEFAULT_CONFIG = {
+    "joystick_pos": [180, 620],
+    "joystick_radius": 90,
+    "ball_pos": [90, 180],
+    "keyboard_pos": [420, 520],
+    "custom_buttons": [],
+    "sensibilidade_mouse": 1.5,
+    "travar_cursor": True,
+    "botao_direito_camera": True,
+    "joystick_ativo": True,
+    "teclado_ativo": False,
+    "custom_ativo": True
+}
 
-          if (-not $tsIP) { Write-Error "Tailscale IP not assigned"; exit 1 }
-          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+def carregar_config():
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                cfg = DEFAULT_CONFIG.copy()
+                cfg.update(data)
+                return cfg
+        except Exception:
+            pass
+    return DEFAULT_CONFIG.copy()
 
-      - name: Iniciar salvamento automatico do banco (a cada 3 min)
-        shell: pwsh
-        run: |
-          $syncScript = @'
-          $estado = "C:\estado_pc"
-          $dados = "C:\Dados"
-          $repoUrl = "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+def salvar_config(cfg):
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        print("Erro ao salvar config:", e)
 
-          Set-Location $estado
-          git config user.name "github-actions"
-          git config user.email "github-actions@users.noreply.github.com"
+user32 = ctypes.WinDLL("user32", use_last_error=True)
 
-          while ($true) {
-            try {
-              if (Test-Path "C:\Users\RDP\AppData\Local\Roblox") {
-                robocopy "C:\Users\RDP\AppData\Local\Roblox" "C:\Dados\RobloxAppData" /E /NFL /NDL /NJH /NJS /NP | Out-Null
-              }
-              if (Test-Path "C:\Users\RDP\Documents\Roblox") {
-                robocopy "C:\Users\RDP\Documents\Roblox" "C:\Dados\RobloxProjetos" /E /NFL /NDL /NJH /NJS /NP | Out-Null
-              }
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_SCANCODE = 0x0008
+KEYEVENTF_EXTENDEDKEY = 0x0001
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
 
-              if (Test-Path "$estado\backup\dados.zip") { Remove-Item "$estado\backup\dados.zip" -Force }
-              Compress-Archive -Path "$dados\*" -DestinationPath "$estado\backup\dados.zip" -Force -CompressionLevel Optimal
+ULONG_PTR = ctypes.c_size_t
 
-              git add .
-              git commit -m "Backup automatico $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" --allow-empty
-              git push origin estado-pc
-            } catch {
-              Write-Host "Erro no backup: $_"
-            }
-            Start-Sleep -Seconds 180
-          }
-          '@
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
 
-          Set-Content -Path "C:\sync_banco.ps1" -Value $syncScript -Encoding UTF8
-          $p = Start-Process pwsh -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File C:\sync_banco.ps1" -WindowStyle Hidden -PassThru
-          $p.Id | Set-Content "C:\sync_pid.txt"
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
 
-      - name: Verificar RDP
-        shell: pwsh
-        run: |
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
-          if (-not $testResult.TcpTestSucceeded) {
-              Write-Error "TCP 3389 falhou"
-              exit 1
-          }
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD), ("wParamH", wintypes.WORD)]
 
-      - name: Manter conexao ativa (desliga RDP faltando ~15 min pro fim)
-        shell: pwsh
-        run: |
-          Write-Host "`n=== RDP ACCESS ==="
-          Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: RDP (dominio: .\RDP)"
-          Write-Host "Password: $env:RDP_PASS"
-          Write-Host "==================`n"
+class INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
 
-          $inicio = [datetime]::Parse($env:JOB_START)
-          # Fica ligado ate 345 min (5h45m). Os 15 min restantes sao pro backup final.
-          while (((Get-Date) - $inicio).TotalMinutes -lt 345) {
-              Write-Host "[$(Get-Date)] RDP Active"
-              Start-Sleep -Seconds 60
-          }
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("union", INPUT_UNION)]
 
-          Write-Host "[$(Get-Date)] Fase 1: desligando RDP para o usuario (sem matar o Actions)..."
-          & logoff.exe RDP 2>$null
+def _send_input(inp):
+    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+def send_key_scancode(scancode, keyup=False, extended=False):
+    flags = KEYEVENTF_SCANCODE
+    if keyup: flags |= KEYEVENTF_KEYUP
+    if extended: flags |= KEYEVENTF_EXTENDEDKEY
+    inp = INPUT(type=INPUT_KEYBOARD, union=INPUT_UNION(ki=KEYBDINPUT(0, scancode, flags, 0, 0)))
+    _send_input(inp)
+
+def send_mouse_move(dx, dy):
+    inp = INPUT(type=INPUT_MOUSE, union=INPUT_UNION(mi=MOUSEINPUT(int(dx), int(dy), 0, MOUSEEVENTF_MOVE, 0, 0)))
+    _send_input(inp)
+
+def send_mouse_button(button="right", down=True):
+    if button == "right":
+        flag = MOUSEEVENTF_RIGHTDOWN if down else MOUSEEVENTF_RIGHTUP
+    else:
+        flag = MOUSEEVENTF_LEFTDOWN if down else MOUSEEVENTF_LEFTUP
+    inp = INPUT(type=INPUT_MOUSE, union=INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, flag, 0, 0)))
+    _send_input(inp)
+
+def mover_cursor_centro():
+    sw = user32.GetSystemMetrics(0)
+    sh = user32.GetSystemMetrics(1)
+    user32.SetCursorPos(sw // 2, sh // 2)
+
+KEYMAP = {
+    "W": (0x11, False), "A": (0x1E, False), "S": (0x1F, False), "D": (0x20, False),
+    "E": (0x12, False), "Q": (0x10, False), "R": (0x13, False), "F": (0x21, False),
+    "Z": (0x2C, False), "X": (0x2D, False), "C": (0x2E, False), "V": (0x2F, False),
+    "B": (0x30, False), "G": (0x22, False), "H": (0x23, False), "T": (0x14, False),
+    "1": (0x02, False), "2": (0x03, False), "3": (0x04, False), "4": (0x05, False),
+    "5": (0x06, False), "6": (0x07, False), "7": (0x08, False), "8": (0x09, False),
+    "9": (0x0A, False), "0": (0x0B, False),
+    "SPACE": (0x39, False), "ESPAÇO": (0x39, False),
+    "SHIFT": (0x2A, False), "CTRL": (0x1D, False), "ALT": (0x38, False),
+    "ENTER": (0x1C, False), "ESC": (0x01, False), "TAB": (0x0F, False),
+    "F1": (0x3B, False), "F2": (0x3C, False), "F3": (0x3D, False), "F4": (0x3E, False),
+    "F5": (0x3F, False), "F6": (0x40, False), "F7": (0x41, False), "F8": (0x42, False),
+    "UP": (0x48, True), "DOWN": (0x50, True), "LEFT": (0x4B, True), "RIGHT": (0x4D, True),
+}
+
+def resolver_tecla(nome):
+    return KEYMAP.get(nome.strip().upper())
+
+TRANSPARENT_COLOR = "#010101"
+
+class ControleGamerApp:
+    def __init__(self):
+        self.cfg = carregar_config()
+        self.root = tk.Tk()
+        self.root.title("Controle Gamer Overlay")
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-fullscreen", True)
+        self.root.configure(bg=TRANSPARENT_COLOR)
+        self.root.attributes("-transparentcolor", TRANSPARENT_COLOR)
+
+        self.canvas = tk.Canvas(self.root, bg=TRANSPARENT_COLOR, highlightthickness=0, bd=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.root.bind("<Escape>", lambda e: self.root.destroy())
+
+        self.teclas_pressionadas = set()
+        self.modo_atual = None
+        self.menu_aberto = False
+        self.arrastando_bolinha = False
+        self.camera_ativa = False
+        self.ultimo_mouse_x = 0
+        self.ultimo_mouse_y = 0
+        self.acc_dx = 0.0
+        self.acc_dy = 0.0
+        self.botao_direito_segurando = False
+        self.joystick_ativa = False
+        self.joystick_keys_atuais = set()
+        self.joystick_cx = self.cfg["joystick_pos"][0]
+        self.joystick_cy = self.cfg["joystick_pos"][1]
+        self.joystick_r = self.cfg["joystick_radius"]
+        self.custom_widgets = []
+        self.botoes_teclado_refs = []
+        self.menu_ids = []
+
+        self.desenhar_bolinha()
+        self.root.after(200, self.atualizar_resolucao)
+
+        # Controles ja ligados ao abrir
+        if self.cfg.get("joystick_ativo", True):
+            self.modo_atual = "joystick"
+            self.desenhar_joystick()
+        if self.cfg.get("teclado_ativo", False):
+            self.desenhar_teclado()
+        if self.cfg.get("custom_ativo", True) and self.cfg["custom_buttons"]:
+            self.desenhar_custom_ui()
+
+    def atualizar_resolucao(self):
+        self.sw = self.root.winfo_screenwidth()
+        self.sh = self.root.winfo_screenheight()
+
+    def desenhar_bolinha(self):
+        bx, by = self.cfg["ball_pos"]
+        r = 28
+        self.ball_bg = self.canvas.create_oval(bx-r, by-r, bx+r, by+r, fill="#1E88E5", outline="#FFFFFF", width=2)
+        self.ball_txt = self.canvas.create_text(bx, by, text="G", fill="white", font=("Segoe UI", 16, "bold"))
+        for item in (self.ball_bg, self.ball_txt):
+            self.canvas.tag_bind(item, "<ButtonPress-1>", self.ball_press)
+            self.canvas.tag_bind(item, "<B1-Motion>", self.ball_drag)
+            self.canvas.tag_bind(item, "<ButtonRelease-1>", self.ball_release)
+
+    def ball_press(self, event):
+        self.arrastando_bolinha = True
+        self.ball_start_x = event.x
+        self.ball_start_y = event.y
+        coords = self.canvas.coords(self.ball_bg)
+        self.ball_orig_x = (coords[0] + coords[2]) / 2
+        self.ball_orig_y = (coords[1] + coords[3]) / 2
+
+    def ball_drag(self, event):
+        if not self.arrastando_bolinha: return
+        nx = self.ball_orig_x + (event.x - self.ball_start_x)
+        ny = self.ball_orig_y + (event.y - self.ball_start_y)
+        r = 28
+        self.canvas.coords(self.ball_bg, nx-r, ny-r, nx+r, ny+r)
+        self.canvas.coords(self.ball_txt, nx, ny)
+        self.cfg["ball_pos"] = [int(nx), int(ny)]
+
+    def ball_release(self, event):
+        if not self.arrastando_bolinha: return
+        self.arrastando_bolinha = False
+        moveu = math.hypot(event.x - self.ball_start_x, event.y - self.ball_start_y) > 8
+        if not moveu:
+            self.toggle_menu()
+        salvar_config(self.cfg)
+
+    def limpar_menu(self):
+        for i in self.menu_ids:
+            self.canvas.delete(i)
+        self.menu_ids.clear()
+
+    def toggle_menu(self):
+        if self.menu_aberto:
+            self.fechar_tudo()
+            return
+        self.menu_aberto = True
+        bx, by = self.cfg["ball_pos"]
+        opcoes = [
+            ("Joystick", self.toggle_joystick),
+            ("Teclado", self.toggle_teclado),
+            ("Personalizado", self.abrir_custom_dialog),
+            ("Mouse/Camera", self.toggle_camera),
+            ("Salvar", lambda: salvar_config(self.cfg)),
+            ("Sair", self.root.destroy),
+        ]
+        x = bx + 40
+        y = by - 20
+        for idx, (label, cmd) in enumerate(opcoes):
+            yy = y + idx * 42
+            rect = self.canvas.create_rectangle(x, yy, x+175, yy+34, fill="#111827", outline="#3B82F6", width=2)
+            txt = self.canvas.create_text(x+87, yy+17, text=label, fill="white", font=("Segoe UI", 10, "bold"))
+            for item in (rect, txt):
+                self.canvas.tag_bind(item, "<ButtonRelease-1>", lambda e, c=cmd: c())
+            self.menu_ids.extend([rect, txt])
+
+    def fechar_tudo(self):
+        self.modo_atual = None
+        self.menu_aberto = False
+        self.limpar_menu()
+        self.remover_joystick()
+        self.remover_teclado()
+        self.remover_custom_ui()
+        self.desligar_camera()
+        self.soltar_todas_teclas()
+
+    def toggle_joystick(self):
+        if self.modo_atual == "joystick":
+            self.remover_joystick()
+            self.modo_atual = None
+        else:
+            self.remover_joystick()
+            self.modo_atual = "joystick"
+            self.desenhar_joystick()
+
+    def desenhar_joystick(self):
+        cx, cy, r = self.joystick_cx, self.joystick_cy, self.joystick_r
+        self.joy_base = self.canvas.create_oval(cx-r, cy-r, cx+r, cy+r, fill="#0F172A", outline="#38BDF8", width=3)
+        self.joy_knob = self.canvas.create_oval(cx-32, cy-32, cx+32, cy+32, fill="#38BDF8", outline="white", width=2)
+        self.joy_center = (cx, cy)
+        for item in (self.joy_base, self.joy_knob):
+            self.canvas.tag_bind(item, "<ButtonPress-1>", self.joy_press)
+            self.canvas.tag_bind(item, "<B1-Motion>", self.joy_drag)
+            self.canvas.tag_bind(item, "<ButtonRelease-1>", self.joy_release)
+
+    def joy_press(self, event):
+        self.joystick_ativa = True
+        self.joy_drag(event)
+
+    def joy_drag(self, event):
+        if not self.joystick_ativa: return
+        cx, cy = self.joy_center
+        dx = event.x - cx
+        dy = event.y - cy
+        dist = math.hypot(dx, dy)
+        max_r = self.joystick_r - 20
+        if dist > max_r:
+            dx = dx / dist * max_r
+            dy = dy / dist * max_r
+            dist = max_r
+        self.canvas.coords(self.joy_knob, cx+dx-32, cy+dy-32, cx+dx+32, cy+dy+32)
+        novas = set()
+        deadzone = 22
+        if dist > deadzone:
+            nx, ny = dx / max_r, dy / max_r
+            if ny < -0.35: novas.add("W")
+            if ny > 0.35: novas.add("S")
+            if nx < -0.35: novas.add("A")
+            if nx > 0.35: novas.add("D")
+            if dist > max_r * 0.92: novas.add("SHIFT")
+        self.aplicar_teclas_joystick(novas)
+
+    def joy_release(self, event):
+        self.joystick_ativa = False
+        cx, cy = self.joy_center
+        self.canvas.coords(self.joy_knob, cx-32, cy-32, cx+32, cy+32)
+        self.aplicar_teclas_joystick(set())
+
+    def aplicar_teclas_joystick(self, novas):
+        remover = self.joystick_keys_atuais - novas
+        adicionar = novas - self.joystick_keys_atuais
+        for k in remover:
+            sc = resolver_tecla(k)
+            if sc: send_key_scancode(sc[0], keyup=True, extended=sc[1])
+        for k in adicionar:
+            sc = resolver_tecla(k)
+            if sc: send_key_scancode(sc[0], keyup=False, extended=sc[1])
+        self.joystick_keys_atuais = novas
+
+    def remover_joystick(self):
+        self.aplicar_teclas_joystick(set())
+        if hasattr(self, "joy_base"):
+            try:
+                self.canvas.delete(self.joy_base)
+                self.canvas.delete(self.joy_knob)
+            except Exception: pass
+
+    def toggle_teclado(self):
+        if self.botoes_teclado_refs:
+            self.remover_teclado()
+        else:
+            self.desenhar_teclado()
+
+    def desenhar_teclado(self):
+        self.remover_teclado()
+        x0, y0 = self.cfg["keyboard_pos"]
+        teclas = [["W", "A", "S", "D", "SPACE"], ["SHIFT", "E", "R", "F", "Q"], ["1", "2", "3", "4", "ESC"]]
+        bw, bh, gap = 70, 56, 8
+        for row_i, row in enumerate(teclas):
+            for col_i, tecla in enumerate(row):
+                x = x0 + col_i * (bw + gap)
+                y = y0 + row_i * (bh + gap)
+                rect = self.canvas.create_rectangle(x, y, x+bw, y+bh, fill="#1F2937", outline="#60A5FA", width=2)
+                txt = self.canvas.create_text(x+bw/2, y+bh/2, text=tecla, fill="white", font=("Segoe UI", 10, "bold"))
+                for item in (rect, txt):
+                    self.canvas.tag_bind(item, "<ButtonPress-1>", lambda e, t=tecla, r=rect: self.key_press(t, r))
+                    self.canvas.tag_bind(item, "<ButtonRelease-1>", lambda e, t=tecla, r=rect: self.key_release(t, r))
+                self.botoes_teclado_refs.extend([rect, txt])
+
+    def key_press(self, tecla, rect):
+        if tecla not in self.teclas_pressionadas:
+            sc = resolver_tecla(tecla)
+            if sc:
+                send_key_scancode(sc[0], keyup=False, extended=sc[1])
+                self.teclas_pressionadas.add(tecla)
+            self.canvas.itemconfig(rect, fill="#2563EB")
+
+    def key_release(self, tecla, rect):
+        if tecla in self.teclas_pressionadas:
+            sc = resolver_tecla(tecla)
+            if sc: send_key_scancode(sc[0], keyup=True, extended=sc[1])
+            self.teclas_pressionadas.discard(tecla)
+            self.canvas.itemconfig(rect, fill="#1F2937")
+
+    def remover_teclado(self):
+        for i in self.botoes_teclado_refs:
+            try: self.canvas.delete(i)
+            except Exception: pass
+        self.botoes_teclado_refs.clear()
+        self.soltar_todas_teclas()
+
+    def soltar_todas_teclas(self):
+        for t in list(self.teclas_pressionadas):
+            sc = resolver_tecla(t)
+            if sc: send_key_scancode(sc[0], keyup=True, extended=sc[1])
+        self.teclas_pressionadas.clear()
+        self.aplicar_teclas_joystick(set())
+
+    def abrir_custom_dialog(self):
+        self.limpar_menu()
+        self.menu_aberto = False
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Novo Botao")
+        dlg.attributes("-topmost", True)
+        dlg.geometry("280x170")
+        tkk.Label(dlg, text="Nome do botao:").pack(pady=(10, 2))
+        entry_nome = tk.Entry(dlg); entry_nome.pack(); entry_nome.insert(0, "Kamehameha")
+        tk.Label(dlg, text="Tecla (ex: Q, SPACE, F1):").pack(pady=(8, 2))
+        entry_tecla = tk.Entry(dlg); entry_tecla.pack(); entry_tecla.insert(0, "Q")
+        def adicionar():
+            nome = entry_nome.get().strip() or "Botao"
+            tecla = entry_tecla.get().strip().upper()
+            if not resolver_tecla(tecla):
+                tk.Label(dlg, text="Tecla invalida!", fg="red").pack()
+                return
+            self.cfg["custom_buttons"].append({"label": nome, "key": tecla, "x": 500, "y": 400})
+            salvar_config(self.cfg)
+            dlg.destroy()
+            self.desenhar_custom_ui()
+        tk.Button(dlg, text="Adicionar", command=adicionar, bg="#2563EB", fg="white").pack(pady=12)
+
+    def desenhar_custom_ui(self):
+        self.remover_custom_ui()
+        for idx, btn in enumerate(self.cfg["custom_buttons"]):
+            x, y = btn["x"], btn["y"]
+            w, h = 120, 54
+            rect = self.canvas.create_rectangle(x, y, x+w, y+h, fill="#4C1D95", outline="#A78BFA", width=2)
+            txt = self.canvas.create_text(x+w/2, y+h/2, text=f"{btn['label']}\n[{btn['key']}]", fill="white", font=("Segoe UI", 9, "bold"), justify="center")
+            for item in (rect, txt):
+                self.canvas.tag_bind(item, "<ButtonPress-1>", lambda e, i=idx: self.custom_press(i))
+                self.canvas.tag_bind(item, "<ButtonRelease-1>", lambda e, i=idx: self.custom_release(i))
+                self.canvas.tag_bind(item, "<ButtonPress-3>", lambda e, i=idx: self.custom_drag_start(e, i))
+                self.canvas.tag_bind(item, "<B3-Motion>", lambda e, i=idx: self.custom_drag_move(e, i))
+            self.custom_widgets.extend([rect, txt])
+
+    def custom_press(self, idx):
+        btn = self.cfg["custom_buttons"][idx]
+        sc = resolver_tecla(btn["key"])
+        if sc: send_key_scancode(sc[0], keyup=False, extended=sc[1])
+
+    def custom_release(self, idx):
+        btn = self.cfg["custom_buttons"][idx]
+        sc = resolver_tecla(btn["key"])
+        if sc: send_key_scancode(sc[0], keyup=True, extended=sc[1])
+
+    def custom_drag_start(self, event, idx):
+        self.drag_idx = idx
+        self.drag_off_x = event.x - self.cfg["custom_buttons"][idx]["x"]
+        self.drag_off_y = event.y - self.cfg["custom_buttons"][idx]["y"]
+
+    def custom_drag_move(self, event, idx):
+        if getattr(self, "drag_idx", None) != idx: return
+        nx = event.x - self.drag_off_x
+        ny = event.y - self.drag_off_y
+        self.cfg["custom_buttons"][idx]["x"] = int(nx)
+        self.cfg["custom_buttons"][idx]["y"] = int(ny)
+        self.desenhar_custom_ui()
+
+    def remover_custom_ui(self):
+        for i in self.custom_widgets:
+            try: self.canvas.delete(i)
+            except Exception: pass
+        self.custom_widgets.clear()
+
+    def toggle_camera(self):
+        if self.camera_ativa:
+            self.desligar_camera()
+        else:
+            self.ligar_camera()
+
+    def ligar_camera(self):
+        self.camera_ativa = True
+        self.acc_dx = 0.0
+        self.acc_dy = 0.0
+        if self.cfg["botao_direito_camera"]:
+            send_mouse_button("right", down=True)
+            self.botao_direito_segurando = True
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        self.cam_rect = self.canvas.create_rectangle(int(sw*0.55), 80, sw-40, sh-120, fill="#0F172A", outline="#22C55E", width=3, stipple="gray50")
+        self.cam_txt = self.canvas.create_text(int(sw*0.55)+180, 110, text="CAMERA ATIVA - Arraste aqui para girar", fill="#22C55E", font=("Segoe UI", 11, "bold"))
+        for item in (self.cam_rect, self.cam_txt):
+            self.canvas.tag_bind(item, "<ButtonPress-1>", self.cam_press)
+            self.canvas.tag_bind(item, "<B1-Motion>", self.cam_drag)
+            self.canvas.tag_bind(item, "<ButtonRelease-1>", self.cam_release)
+        if self.cfg["travar_cursor"]: mover_cursor_centro()
+
+    def cam_press(self, event):
+        self.ultimo_mouse_x = event.x
+        self.ultimo_mouse_y = event.y
+        self.acc_dx = 0.0
+        self.acc_dy = 0.0
+        if self.cfg["travar_cursor"]: mover_cursor_centro()
+
+    def cam_drag(self, event):
+        if not self.camera_ativa: return
+        dx = event.x - self.ultimo_mouse_x
+        dy = event.y - self.ultimo_mouse_y
+        self.ultimo_mouse_x = event.x
+        self.ultimo_mouse_y = event.y
+        sens = self.cfg["sensibilidade_mouse"]
+        self.acc_dx += dx * sens
+        self.acc_dy += dy * sens
+        mov_x = int(self.acc_dx)
+        mov_y = int(self.acc_dy)
+        if mov_x != 0 or mov_y != 0:
+            send_mouse_move(mov_x, mov_y)
+            self.acc_dx -= mov_x
+            self.acc_dy -= mov_y
+        if self.cfg["travar_cursor"]: mover_cursor_centro()
+
+    def cam_release(self, event): pass
+
+    def desligar_camera(self):
+        if hasattr(self, "cam_rect"):
+            try:
+                self.canvas.delete(self.cam_rect)
+                self.canvas.delete(self.cam_txt)
+            except Exception: pass
+        if self.botao_direito_segurando:
+            send_mouse_button("right", down=False)
+            self.botao_direito_segurando = False
+        self.camera_ativa = False
+
+    def run(self):
+        self.root.mainloop()
+
+if __name__ == "__main__":
+    ControleGamerApp().run()
+'@
+
+      Set-Content -Path "C:\Dados\controle_gamer.py" -Value $pyCode -Encoding UTF8
+
+      $cfgPath = "C:\Dados\config_controle.json"
+      if (-not (Test-Path $cfgPath)) {
+        @{
+          joystick_pos = @(180, 620)
+          joystick_radius = 90
+          ball_pos = @(90, 180)
+          keyboard_pos = @(420, 520)
+          custom_buttons = @()
+          sensibilidade_mouse = 1.5
+          travar_cursor = $true
+          botao_direito_camera = $true
+          joystick_ativo = $true
+          teclado_ativo = $false
+          custom_ativo = $true
+        } | ConvertTo-Json -Depth 10 | Set-Content -Path $cfgPath -Encoding UTF8
+      }
+
+      $pyw = (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
+      if (-not $pyw) { $pyw = (Get-Command python.exe).Source }
+
+      $startup = "C:\Users\RDP\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+      New-Item -ItemType Directory -Path $startup -Force | Out-Null
+
+      $vbs = @"
+Set WshShell = CreateObject("WScript.Shell")
+WshShell.CurrentDirectory = "C:\Dados"
+WshShell.Run """$pyw"" ""C:\Dados\controle_gamer.py""", 0, False
+"@
+      Set-Content -Path "$startup\controle_gamer.vbs" -Value $vbs -Encoding ASCII
+
+      icacls "C:\Dados" /grant "RDP:(OI)(CI)F" /T | Out-Null
+
+  - name: Instalar Tailscale
+    shell: pwsh
+    run: |
+      $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+      $installerPath = "$env:TEMP\tailscale.msi"
+      Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+      Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+      Remove-Item $installerPath -Force
+
+  - name: Conectar Tailscale
+    shell: pwsh
+    run: |
+      & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
+
+      $tsIP = $null
+      $retries = 0
+      while (-not $tsIP -and $retries -lt 10) {
+          $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
           Start-Sleep -Seconds 5
-          Remove-NetFirewallRule -DisplayName "RDP-Tailscale" -ErrorAction SilentlyContinue
-          Stop-Service -Name TermService -Force -ErrorAction SilentlyContinue
-          Write-Host "[$(Get-Date)] RDP derrubado. Actions continua rodando pro backup final..."
+          $retries++
+      }
 
-      - name: Salvar banco ao encerrar (sempre roda)
-        if: always()
-        shell: pwsh
-        run: |
-          # Para o backup automatico do fundo pra nao dar conflito no git
-          if (Test-Path "C:\sync_pid.txt") {
-            $syncPid = Get-Content "C:\sync_pid.txt" -ErrorAction SilentlyContinue
-            if ($syncPid) { Stop-Process -Id $syncPid -Force -ErrorAction SilentlyContinue }
-          }
+      if (-not $tsIP) { Write-Error "Tailscale IP not assigned"; exit 1 }
+      echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
 
-          $estado = "C:\estado_pc"
-          $dados = "C:\Dados"
+  - name: Iniciar salvamento automatico do banco (a cada 5 min)
+    shell: pwsh
+    run: |
+      $syncScript = @'
+      $estado = "C:\estado_pc"
+      $dados = "C:\Dados"
+      $repoUrl = "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
 
+      Set-Location $estado
+      git config user.name "github-actions"
+      git config user.email "github-actions@users.noreply.github.com"
+
+      while ($true) {
+        try {
           if (Test-Path "C:\Users\RDP\AppData\Local\Roblox") {
             robocopy "C:\Users\RDP\AppData\Local\Roblox" "C:\Dados\RobloxAppData" /E /NFL /NDL /NJH /NJS /NP | Out-Null
           }
+          if (Test-Path "C:\Users\RDP\Documents\Roblox") {
+            robocopy "C:\Users\RDP\Documents\Roblox" "C:\Dados\RobloxProjetos" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          }
+
+          if (Test-Path "$estado\backup\dados.zip") { Remove-Item "$estado\backup\dados.zip" -Force }
+          Compress-Archive -Path "$dados\*" -DestinationPath "$estado\backup\dados.zip" -Force -CompressionLevel Optimal
+
+          git add .
+          git commit -m "Backup automatico $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" --allow-empty
+          git push origin estado-pc
+        } catch {
+          Write-Host "Erro no backup: $_"
+        }
+        Start-Sleep -Seconds 300
+      }
+      '@
+
+      Set-Content -Path "C:\sync_banco.ps1" -Value $syncScript -Encoding UTF8
+      $p = Start-Process pwsh -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File C:\sync_banco.ps1" -WindowStyle Hidden -PassThru
+      $p.Id | Set-Content "C:\sync_pid.txt"
+
+  - name: Verificar RDP
+    shell: pwsh
+    run: |
+      Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+      $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+      if (-not $testResult.TcpTestSucceeded) {
+          Write-Error "TCP 3389 falhou"
+          exit 1
+      }
+
+  - name: Manter conexao ativa (desliga RDP faltando ~15 min pro fim)
+    shell: pwsh
+    run: |
+      Write-Host "`n=== RDP ACCESS ==="
+      Write-Host "Address: $env:TAILSCALE_IP"
+      Write-Host "Username: RDP (dominio: .\RDP)"
+      Write-Host "Password: $env:RDP_PASS"
+      Write-Host "==================`n"
+
+      $inicio = [datetime]::Parse($env:JOB_START)
+      while (((Get-Date) - $inicio).TotalMinutes -lt 345) {
+          Write-Host "[$(Get-Date)] RDP Active"
+          Start-Sleep -Seconds 60
+      }
+
+      Write-Host "[$(Get-Date)] Fase 1: desligando RDP para o usuario..."
+      & logoff.exe RDP 2>$null
+      Start-Sleep -Seconds 5
+      Remove-NetFirewallRule -DisplayName "RDP-Tailscale" -ErrorAction SilentlyContinue
+      Stop-Service -Name TermService -Force -ErrorAction SilentlyContinue
+      Write-Host "[$(Get-Date)] RDP derrubado. Actions continua rodando pro backup final..."
+
+  - name: Salvar banco ao encerrar (sempre roda)
+    if: always()
+    shell: pwsh
+    run: |
+      if (Test-Path "C:\sync_pid.txt") {
+        $syncPid = Get-Content "C:\sync_pid.txt" -ErrorAction SilentlyContinue
+        if ($syncPid) { Stop-Process -Id $syncPid -Force -ErrorAction SilentlyContinue }
+      }
+
+      $estado = "C:\estado_pc"
+      $dados = "C:\Dados"
+
+      if (Test-Path "C:\Users\RDP\AppData\Local\Roblox") {
+        robocopy "C:\Users\RDP\AppData\Local\Roblox" "C:\Dados\RobloxAppData" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+      }
+      if (Test-Path "C:\Users\RDP\Documents\Roblox") {
+        robocopy "C:\Users\RDP\Documents\Roblox" "C:\Dados\RobloxProjetos" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+      }
+
+      New-Item -ItemType Directory -Path "$estado\backup" -Force | Out-Null
+      if (Test-Path "$estado\backup\dados.zip") { Remove-Item "$estado\backup\dados.zip" -Force }
+      Compress-Archive -Path "$dados\*" -DestinationPath "$estado\backup\dados.zip" -Force
+
+      Set-Location $estado
+      git config user.name "github-actions"
+      git config user.email "github-actions@users.noreply.github.com"
+      git add .
+      git commit -m "Backup final $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" --allow-empty
+      git push origin estado-pc
+
+      Write-Host "[$(Get-Date)] Backup final concluido."
           if (Test-Path "C:\Users\RDP\Documents\Roblox") {
             robocopy "C:\Users\RDP\Documents\Roblox" "C:\Dados\RobloxProjetos" /E /NFL /NDL /NJH /NJS /NP | Out-Null
           }
