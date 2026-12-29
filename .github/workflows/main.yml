@@ -3,42 +3,90 @@ name: RDP
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 3600
+    timeout-minutes: 360
 
     steps:
-      - name: Configure Core RDP Settings
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Restaurar banco/estado do branch estado-pc
+        shell: pwsh
+        run: |
+          $repoUrl = "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          $estado = "C:\estado_pc"
+
+          if (Test-Path $estado) { Remove-Item $estado -Recurse -Force }
+
+          $hasBranch = git ls-remote --heads $repoUrl estado-pc
+          if ($hasBranch) {
+            git clone --branch estado-pc --single-branch $repoUrl $estado
+          } else {
+            New-Item -ItemType Directory -Path $estado | Out-Null
+            Set-Location $estado
+            git init
+            git remote add origin $repoUrl
+            git checkout -b estado-pc
+          }
+
+          New-Item -ItemType Directory -Path "$estado\database" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$estado\backup" -Force | Out-Null
+
+          $db = "$estado\database\pc_state.json"
+          if (-not (Test-Path $db)) {
+            @{
+              criado_em = (Get-Date).ToString("o")
+              roblox_projetos = @()
+              roblox_plugins = @()
+              apps_instalados = @("RobloxStudio")
+              compras = @()
+              configuracoes = @{}
+              progresso_jogo = @{}
+            } | ConvertTo-Json -Depth 10 | Set-Content -Path $db -Encoding UTF8
+          }
+
+          # Restaura arquivos para C:\Dados
+          New-Item -ItemType Directory -Path "C:\Dados" -Force | Out-Null
+          if (Test-Path "$estado\backup\dados.zip") {
+            Expand-Archive -Path "$estado\backup\dados.zip" -DestinationPath "C:\Dados" -Force
+          }
+
+          Set-Location $env:GITHUB_WORKSPACE
+
+      - name: Configurar RDP
+        shell: pwsh
         run: |
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-                             -Name "fDenyTSConnections" -Value 0 -Force
+                           -Name "fDenyTSConnections" -Value 0 -Force
 
-          # NLA desativado, mas mantendo TLS/SSL (evita erro 0x204 no RD Client)
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "UserAuthentication" -Value 0 -Force
+                           -Name "UserAuthentication" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "SecurityLayer" -Value 2 -Force
+                           -Name "SecurityLayer" -Value 2 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "MinEncryptionLevel" -Value 2 -Force
+                           -Name "MinEncryptionLevel" -Value 2 -Force
 
-          # Libera porta 3389 para todos os perfis de rede
           Remove-NetFirewallRule -DisplayName "RDP-Tailscale" -ErrorAction SilentlyContinue
           New-NetFirewallRule -DisplayName "RDP-Tailscale" `
             -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow -Profile Any
 
-          # Reinicia o serviço RDP
           Stop-Service -Name TermService -Force
           Start-Service -Name TermService
 
-      - name: Create RDP User with Secure Password
+      - name: Criar usuario RDP
+        shell: pwsh
         run: |
           Add-Type -AssemblyName System.Security
           $charSet = @{
               Upper   = [char[]](65..90)
               Lower   = [char[]](97..122)
               Number  = [char[]](48..57)
-              Special = [char[]](33,35,36,37,42,43,45,61,64) # ! # $ % * + - = @
+              Special = [char[]](33,35,36,37,42,43,45,61,64)
           }
           $rawPassword = @()
           $rawPassword += $charSet.Upper | Get-Random -Count 4
@@ -55,21 +103,35 @@ jobs:
           echo "RDP_USER=RDP" >> $env:GITHUB_ENV
           echo "RDP_PASS=$password" >> $env:GITHUB_ENV
 
-          if (-not (Get-LocalUser -Name "RDP")) {
-              Write-Error "User creation failed"
-              exit 1
+          # Permissão total do usuário RDP em C:\Dados
+          icacls "C:\Dados" /grant "RDP:(OI)(CI)F" /T | Out-Null
+
+      - name: Instalar Roblox Studio e ferramentas
+        shell: pwsh
+        run: |
+          $studio = "C:\Program Files (x86)\Roblox\Versions"
+          if (-not (Test-Path $studio)) {
+            $url = "https://setup.rbxcdn.com/RobloxStudioInstaller.exe"
+            $exe = "$env:TEMP\RobloxStudioInstaller.exe"
+            Invoke-WebRequest -Uri $url -OutFile $exe
+            Start-Process $exe -ArgumentList "/silent" -Wait
           }
 
-      - name: Install Tailscale
+          # Cria atalho/mapeamento dos dados do Roblox no perfil do RDP
+          New-Item -ItemType Directory -Path "C:\Users\RDP\AppData\Local\Roblox" -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path "C:\Users\RDP\Documents\Roblox" -Force -ErrorAction SilentlyContinue
+
+      - name: Instalar Tailscale
+        shell: pwsh
         run: |
           $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
           $installerPath = "$env:TEMP\tailscale.msi"
-
           Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
           Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
           Remove-Item $installerPath -Force
 
-      - name: Establish Tailscale Connection
+      - name: Conectar Tailscale
+        shell: pwsh
         run: |
           & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
 
@@ -81,32 +143,91 @@ jobs:
               $retries++
           }
 
-          if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
-          }
+          if (-not $tsIP) { Write-Error "Tailscale IP not assigned"; exit 1 }
           echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
 
-      - name: Verify RDP Accessibility
+      - name: Iniciar salvamento automático do banco (a cada 5 min)
+        shell: pwsh
+        run: |
+          $syncScript = @'
+          $estado = "C:\estado_pc"
+          $dados = "C:\Dados"
+          $repoUrl = "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+
+          Set-Location $estado
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+
+          while ($true) {
+            try {
+              # Copia AppData/Documentos do RDP para C:\Dados antes de zipar
+              if (Test-Path "C:\Users\RDP\AppData\Local\Roblox") {
+                robocopy "C:\Users\RDP\AppData\Local\Roblox" "C:\Dados\RobloxAppData" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+              }
+              if (Test-Path "C:\Users\RDP\Documents\Roblox") {
+                robocopy "C:\Users\RDP\Documents\Roblox" "C:\Dados\RobloxProjetos" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+              }
+
+              if (Test-Path "$estado\backup\dados.zip") { Remove-Item "$estado\backup\dados.zip" -Force }
+              Compress-Archive -Path "$dados\*" -DestinationPath "$estado\backup\dados.zip" -Force -CompressionLevel Optimal
+
+              git add .
+              git commit -m "Backup automatico $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" --allow-empty
+              git push origin estado-pc
+            } catch {
+              Write-Host "Erro no backup: $_"
+            }
+            Start-Sleep -Seconds 300
+          }
+          '@
+
+          Set-Content -Path "C:\sync_banco.ps1" -Value $syncScript -Encoding UTF8
+          Start-Process pwsh -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File C:\sync_banco.ps1" -WindowStyle Hidden
+
+      - name: Verificar RDP
+        shell: pwsh
         run: |
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-
           $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
           if (-not $testResult.TcpTestSucceeded) {
-              Write-Error "TCP connection to RDP port 3389 failed"
+              Write-Error "TCP 3389 falhou"
               exit 1
           }
-          Write-Host "TCP connectivity successful!"
 
-      - name: Maintain Connection
+      - name: Manter conexão ativa
+        shell: pwsh
         run: |
           Write-Host "`n=== RDP ACCESS ==="
           Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: RDP (se pedir dominio, use .\RDP)"
+          Write-Host "Username: RDP (dominio: .\RDP)"
           Write-Host "Password: $env:RDP_PASS"
           Write-Host "==================`n"
-
           while ($true) {
               Write-Host "[$(Get-Date)] RDP Active"
               Start-Sleep -Seconds 300
           }
+
+      - name: Salvar banco ao encerrar (sempre roda)
+        if: always()
+        shell: pwsh
+        run: |
+          $estado = "C:\estado_pc"
+          $dados = "C:\Dados"
+
+          if (Test-Path "C:\Users\RDP\AppData\Local\Roblox") {
+            robocopy "C:\Users\RDP\AppData\Local\Roblox" "C:\Dados\RobloxAppData" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          }
+          if (Test-Path "C:\Users\RDP\Documents\Roblox") {
+            robocopy "C:\Users\RDP\Documents\Roblox" "C:\Dados\RobloxProjetos" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          }
+
+          New-Item -ItemType Directory -Path "$estado\backup" -Force | Out-Null
+          if (Test-Path "$estado\backup\dados.zip") { Remove-Item "$estado\backup\dados.zip" -Force }
+          Compress-Archive -Path "$dados\*" -DestinationPath "$estado\backup\dados.zip" -Force
+
+          Set-Location $estado
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add .
+          git commit -m "Backup final" --allow-empty
+          git push origin estado-pc
