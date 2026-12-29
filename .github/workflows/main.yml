@@ -109,34 +109,14 @@ jobs:
           New-Item -ItemType Directory -Path "C:\Dados" -Force | Out-Null
           icacls "C:\Dados" /grant "RDP:(OI)(CI)F" /T | Out-Null
 
-      - name: Instalar Roblox Studio e preparar perfil RDP
+      - name: Instalar Roblox Studio via winget
         shell: pwsh
         run: |
-          $ProgressPreference = 'SilentlyContinue'
-          $studioDir = "$env:LOCALAPPDATA\Roblox"
-          $exe = "C:\Dados\RobloxStudioInstaller.exe"
-          New-Item -ItemType Directory -Path "C:\Dados" -Force | Out-Null
-
-          if (-not (Test-Path "$studioDir\Versions")) {
-            $url = "https://setup.rbxcdn.com/RobloxStudioInstaller.exe"
-            curl.exe -L --retry 3 --connect-timeout 30 --max-time 180 -o $exe $url
-
-            if (Test-Path $exe) {
-              $p = Start-Process -FilePath $exe -ArgumentList "/silent" -PassThru
-              $waited = 0
-              while (-not $p.HasExited -and $waited -lt 90) {
-                Start-Sleep -Seconds 3
-                $waited += 3
-              }
-              if (-not $p.HasExited) {
-                Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-              }
-            }
-          }
-
-          if ((Test-Path $studioDir) -and -not (Test-Path "C:\Dados\RobloxAppData\Versions")) {
-            robocopy $studioDir "C:\Dados\RobloxAppData" /E /NFL /NDL /NJH /NJS /NP | Out-Null
-          }
+          # winget já vem instalado no windows-latest
+          winget install --id Roblox.RobloxStudio -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
+          # Garante que o perfil do RDP tenha as pastas base
+          New-Item -ItemType Directory -Path "C:\Users\RDP\AppData\Local\Roblox" -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path "C:\Users\RDP\Documents\Roblox" -Force -ErrorAction SilentlyContinue
 
       - name: Criar App Controle Gamer Overlay em C:\Dados
         shell: pwsh
@@ -671,9 +651,9 @@ jobs:
 
           $bat = @"
           @echo off
-          if exist "C:\Dados\RobloxAppData" robocopy "C:\Dados\RobloxAppData" "%LOCALAPPDATA%\Roblox" /E /NFL /NDL /NJH /NJS /NP >nul
           if exist "C:\Dados\RobloxProjetos" robocopy "C:\Dados\RobloxProjetos" "%USERPROFILE%\Documents\Roblox" /E /NFL /NDL /NJH /NJS /NP >nul
-          if exist "C:\Dados\RobloxStudioInstaller.exe" if not exist "%LOCALAPPDATA%\Roblox\Versions" start "" "C:\Dados\RobloxStudioInstaller.exe" /silent
+          if exist "C:\Dados\RobloxPlugins" robocopy "C:\Dados\RobloxPlugins" "%LOCALAPPDATA%\Roblox\Plugins" /E /NFL /NDL /NJH /NJS /NP >nul
+          if exist "C:\Dados\RobloxConfig" robocopy "C:\Dados\RobloxConfig" "%LOCALAPPDATA%\Roblox\Config" /E /NFL /NDL /NJH /NJS /NP >nul
           start "" "$pyw" "C:\Dados\controle_gamer.py"
           "@
           Set-Content -Path "$startup\iniciar_controle_rdp.cmd" -Value $bat -Encoding ASCII
@@ -720,11 +700,19 @@ jobs:
 
           while ($true) {
             try {
-              if (Test-Path "C:\Users\RDP\AppData\Local\Roblox") {
-                robocopy "C:\Users\RDP\AppData\Local\Roblox" "C:\Dados\RobloxAppData" /E /NFL /NDL /NJH /NJS /NP | Out-Null
-              }
               if (Test-Path "C:\Users\RDP\Documents\Roblox") {
                 robocopy "C:\Users\RDP\Documents\Roblox" "C:\Dados\RobloxProjetos" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+              }
+              if (Test-Path "C:\Users\RDP\AppData\Local\Roblox\Plugins") {
+                robocopy "C:\Users\RDP\AppData\Local\Roblox\Plugins" "C:\Dados\RobloxPlugins" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+              }
+              if (Test-Path "C:\Users\RDP\AppData\Local\Roblox\Config") {
+                robocopy "C:\Users\RDP\AppData\Local\Roblox\Config" "C:\Dados\RobloxConfig" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+              }
+
+              # Remove pasta antiga gigante se existir de backups anteriores
+              if (Test-Path "C:\Dados\RobloxAppData") {
+                Remove-Item "C:\Dados\RobloxAppData" -Recurse -Force -ErrorAction SilentlyContinue
               }
 
               if (Test-Path "$estado\backup\dados.zip") { Remove-Item "$estado\backup\dados.zip" -Force }
@@ -788,11 +776,18 @@ jobs:
           $estado = "C:\estado_pc"
           $dados = "C:\Dados"
 
-          if (Test-Path "C:\Users\RDP\AppData\Local\Roblox") {
-            robocopy "C:\Users\RDP\AppData\Local\Roblox" "C:\Dados\RobloxAppData" /E /NFL /NDL /NJH /NJS /NP | Out-Null
-          }
           if (Test-Path "C:\Users\RDP\Documents\Roblox") {
             robocopy "C:\Users\RDP\Documents\Roblox" "C:\Dados\RobloxProjetos" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          }
+          if (Test-Path "C:\Users\RDP\AppData\Local\Roblox\Plugins") {
+            robocopy "C:\Users\RDP\AppData\Local\Roblox\Plugins" "C:\Dados\RobloxPlugins" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          }
+          if (Test-Path "C:\Users\RDP\AppData\Local\Roblox\Config") {
+            robocopy "C:\Users\RDP\AppData\Local\Roblox\Config" "C:\Dados\RobloxConfig" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          }
+
+          if (Test-Path "C:\Dados\RobloxAppData") {
+            Remove-Item "C:\Dados\RobloxAppData" -Recurse -Force -ErrorAction SilentlyContinue
           }
 
           New-Item -ItemType Directory -Path "$estado\backup" -Force | Out-Null
