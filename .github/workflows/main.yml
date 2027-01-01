@@ -47,7 +47,7 @@ jobs:
               criado_em = (Get-Date).ToString("o")
               roblox_projetos = @()
               roblox_plugins = @()
-              apps_instalados = @("RobloxStudio", "ControleGamerOverlay")
+              apps_instalados = @("RobloxStudio", "ControleGamerOverlay", "Blender")
               compras = @()
               configuracoes = @{}
               progresso_jogo = @{}
@@ -70,36 +70,46 @@ jobs:
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
                            -Name "UserAuthentication" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                           -Name "SecurityLayer" -Value 2 -Force
+                           -Name "SecurityLayer" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                           -Name "MinEncryptionLevel" -Value 2 -Force
+                           -Name "MinEncryptionLevel" -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "fEnableWinStation" -Value 1 -Force
 
           Remove-NetFirewallRule -DisplayName "RDP-Tailscale" -ErrorAction SilentlyContinue
           New-NetFirewallRule -DisplayName "RDP-Tailscale" `
-            -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow -Profile Any
+            -Direction Inbound -Protocol TCP -LocalPort 3389 `
+            -Action Allow -Profile Any -EdgeTraversalPolicy Allow | Out-Null
 
-          Stop-Service -Name TermService -Force
-          Start-Service -Name TermService
+          Restart-Service -Name TermService -Force
+          Start-Sleep -Seconds 3
+
+          $listen = Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue
+          if (-not $listen) { Write-Error "RDP nao esta escutando na 3389"; exit 1 }
+          Write-Host "RDP escutando em 3389"
 
       - name: Criar usuario RDP
         shell: pwsh
         run: |
-          Add-Type -AssemblyName System.Security
+          if (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue) {
+            Remove-LocalUser -Name "RDP"
+          }
+
           $charSet = @{
               Upper   = [char[]](65..90)
               Lower   = [char[]](97..122)
               Number  = [char[]](48..57)
               Special = [char[]](33,35,36,37,42,43,45,61,64)
           }
-          $rawPassword = @()
-          $rawPassword += $charSet.Upper | Get-Random -Count 4
-          $rawPassword += $charSet.Lower | Get-Random -Count 4
-          $rawPassword += $charSet.Number | Get-Random -Count 4
-          $rawPassword += $charSet.Special | Get-Random -Count 4
-          $password = -join ($rawPassword | Sort-Object { Get-Random })
+          $raw = @()
+          $raw += $charSet.Upper   | Get-Random -Count 4
+          $raw += $charSet.Lower   | Get-Random -Count 4
+          $raw += $charSet.Number  | Get-Random -Count 4
+          $raw += $charSet.Special | Get-Random -Count 4
+          $password = -join ($raw | Sort-Object { Get-Random })
 
           $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires -PasswordNeverExpires
           Add-LocalGroupMember -Group "Administrators" -Member "RDP"
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
 
@@ -112,11 +122,33 @@ jobs:
       - name: Instalar Roblox Studio via winget
         shell: pwsh
         run: |
-          # winget já vem instalado no windows-latest
           winget install --id Roblox.RobloxStudio -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
-          # Garante que o perfil do RDP tenha as pastas base
           New-Item -ItemType Directory -Path "C:\Users\RDP\AppData\Local\Roblox" -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path "C:\Users\RDP\Documents\Roblox" -Force -ErrorAction SilentlyContinue
+
+      - name: Instalar Blender portatil em C:\Dados
+        shell: pwsh
+        run: |
+          $dest = "C:\Dados\Blender"
+          $exe = Get-ChildItem $dest -Recurse -Filter blender.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $exe) {
+            New-Item -ItemType Directory -Path $dest -Force | Out-Null
+            $zip = "C:\Dados\blender.zip"
+            Invoke-WebRequest -Uri "https://download.blender.org/release/Blender4.2/blender-4.2.3-windows-x64.zip" -OutFile $zip -UseBasicParsing
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
+            Remove-Item $zip -Force
+            $exe = Get-ChildItem $dest -Recurse -Filter blender.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $exe) { Write-Error "blender.exe nao encontrado"; exit 1 }
+          echo "BLENDER_EXE=$($exe.FullName)" >> $env:GITHUB_ENV
+          Write-Host "Blender em $($exe.FullName)"
+
+          $desktop = "C:\Users\RDP\Desktop"
+          New-Item -ItemType Directory -Path $desktop -Force | Out-Null
+          $ws = New-Object -ComObject WScript.Shell
+          $sc = $ws.CreateShortcut("$desktop\Blender.lnk")
+          $sc.TargetPath = $exe.FullName
+          $sc.Save()
 
       - name: Criar App Controle Gamer Overlay em C:\Dados
         shell: pwsh
@@ -673,18 +705,20 @@ jobs:
       - name: Conectar Tailscale
         shell: pwsh
         run: |
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $ts up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID --accept-routes --reset
 
           $tsIP = $null
           $retries = 0
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-              Start-Sleep -Seconds 5
-              $retries++
+          while (-not $tsIP -and $retries -lt 12) {
+              $tsIP = & $ts ip -4
+              if (-not $tsIP) { Start-Sleep -Seconds 5; $retries++ }
           }
 
           if (-not $tsIP) { Write-Error "Tailscale IP not assigned"; exit 1 }
           echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+          Write-Host "Tailscale IP: $tsIP"
+          & $ts status
 
       - name: Iniciar salvamento automatico do banco (a cada 5 min)
         shell: pwsh
@@ -709,8 +743,6 @@ jobs:
               if (Test-Path "C:\Users\RDP\AppData\Local\Roblox\Config") {
                 robocopy "C:\Users\RDP\AppData\Local\Roblox\Config" "C:\Dados\RobloxConfig" /E /NFL /NDL /NJH /NJS /NP | Out-Null
               }
-
-              # Remove pasta antiga gigante se existir de backups anteriores
               if (Test-Path "C:\Dados\RobloxAppData") {
                 Remove-Item "C:\Dados\RobloxAppData" -Recurse -Force -ErrorAction SilentlyContinue
               }
@@ -736,19 +768,21 @@ jobs:
         shell: pwsh
         run: |
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -WarningAction SilentlyContinue
           if (-not $testResult.TcpTestSucceeded) {
-              Write-Error "TCP 3389 falhou"
+              Write-Error "TCP 3389 falhou via Tailscale IP"
               exit 1
           }
+          Write-Host "RDP acessivel via 3389"
 
       - name: Manter conexao ativa (desliga RDP faltando ~15 min pro fim)
         shell: pwsh
         run: |
           Write-Host "`n=== RDP ACCESS ==="
           Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: RDP (dominio: .\RDP)"
+          Write-Host "Username: RDP (use: .\RDP)"
           Write-Host "Password: $env:RDP_PASS"
+          Write-Host "Blender: $env:BLENDER_EXE"
           Write-Host "==================`n"
 
           $inicio = [datetime]::Parse($env:JOB_START)
@@ -785,7 +819,6 @@ jobs:
           if (Test-Path "C:\Users\RDP\AppData\Local\Roblox\Config") {
             robocopy "C:\Users\RDP\AppData\Local\Roblox\Config" "C:\Dados\RobloxConfig" /E /NFL /NDL /NJH /NJS /NP | Out-Null
           }
-
           if (Test-Path "C:\Dados\RobloxAppData") {
             Remove-Item "C:\Dados\RobloxAppData" -Recurse -Force -ErrorAction SilentlyContinue
           }
